@@ -5,6 +5,8 @@ It only ever writes words. Every number and every decision comes from code.
 import asyncio
 import logging
 
+from dsd_common.metrics import record_llm
+
 from .settings import settings
 
 log = logging.getLogger("storefront.llm")
@@ -29,12 +31,16 @@ def _get():
 
 async def write(system: str, human: str, longest: int = 400) -> str | None:
     if not configured():
+        record_llm("storefront", "unconfigured")
         return None
     try:
         model = await asyncio.to_thread(_get)
         reply = await asyncio.wait_for(model.ainvoke([("system", system), ("human", human)]), TIMEOUT_S)
         text = str(reply.content).strip()
-        return text if 0 < len(text) <= longest else None
     except Exception as e:
         log.warning("model failed (%s); using fixed words", type(e).__name__)
+        record_llm("storefront", "fallback")
         return None
+    ok = 0 < len(text) <= longest
+    record_llm("storefront", "ok" if ok else "fallback")
+    return text if ok else None
