@@ -4,7 +4,7 @@ The customer shop, the business portal, the KYC agent and the night negotiator.
 
 - **Owner:** B
 - **Port:** 8011, schema `storefront`. Browsers reach it only through nginx in `web`, which adds the `X-User-*` headers.
-- **Endpoints:** `docs/spec/03-http-apis.md`. **Why it works this way:** D49 to D53 in `docs/spec/06-decisions.md`.
+- **Endpoints:** `docs/spec/03-http-apis.md`. **Why it works this way:** D53 to D57 in `docs/spec/06-decisions.md`.
 
 | File | What it does |
 |---|---|
