@@ -19,6 +19,7 @@ from sqlalchemy import select, update
 
 from dsd_common.db import create_tables
 from dsd_common.log import get_logger
+from dsd_common.metrics import instrument
 
 from . import addon, documents, ids, kyc, negotiator, orders, stock, window
 from .models import SCHEMA, Base, Business, Deal, DemoWindow, Document, Order, Session, engine, utc_now
@@ -41,6 +42,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title=SERVICE, description="Customer shop, business portal and KYC", lifespan=lifespan)
+instrument(app)
 
 
 @app.exception_handler(stock.Unavailable)
