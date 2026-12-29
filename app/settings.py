@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     store_timezone: str = "Asia/Kolkata"  # the clock the two business windows follow
     bulk_discount: float = Field(default=0.08, ge=0, lt=1)  # a full pack against single units
     max_deal_cut: float = Field(default=0.35, ge=0, lt=1)  # the negotiator's deepest cut off the shelf price
+    add_on_discount: float = Field(default=0.25, ge=0, lt=1)  # the basket's low-price extra, off the shelf price
+    add_on_within_hours: float = Field(default=24, gt=0)  # only food this close to its date is offered
     below_cost_within_hours: float = 6  # the same rule as the orchestrator's guardrails
 
     @field_validator("azure_openai_endpoint")
