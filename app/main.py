@@ -20,7 +20,7 @@ from sqlalchemy import select, update
 from dsd_common.db import create_tables
 from dsd_common.log import get_logger
 
-from . import documents, ids, kyc, negotiator, orders, stock, window
+from . import addon, documents, ids, kyc, negotiator, orders, stock, window
 from .models import SCHEMA, Base, Business, Deal, DemoWindow, Document, Order, Session, engine, utc_now
 from .settings import settings
 
@@ -207,14 +207,49 @@ class ShopLine(BaseModel):
     price: float  # what the page showed
 
 
+class AddOnLine(BaseModel):
+    """One unit of the extra the basket was offered."""
+    sku: str
+    price: float  # what the page showed
+
+
 class ShopOrder(BaseModel):
     id: uuid.UUID
     lines: list[ShopLine] = Field(min_length=1, max_length=50)
+    add_on: AddOnLine | None = None
+
+
+class BasketLine(BaseModel):
+    sku: str
+    units: int = Field(gt=0, le=50)
+
+
+class BasketIn(BaseModel):
+    lines: list[BasketLine] = Field(min_length=1, max_length=50)
+    prefer: str | None = None  # the extra already taken, so it does not change under the customer
+
+
+class AddOnView(BaseModel):
+    sku: str
+    name: str
+    category: str
+    price: float
+    usual_price: float
+    goes_with: str
 
 
 def _no_repeats(skus: list[str]) -> None:
     if len(set(skus)) != len(skus):
         raise HTTPException(422, "Each product may be in the order once.")
+
+
+@app.post("/shop/add-on")
+async def shop_add_on(body: BasketIn, _: Customer) -> AddOnView | None:
+    """One low-price extra for this basket, or nothing. It reserves nothing."""
+    _no_repeats([line.sku for line in body.lines])
+    extra = addon.pick(await stock.shelf(), {line.sku: line.units for line in body.lines}, body.prefer)
+    return extra and AddOnView(sku=extra.item.sku, name=extra.item.name, category=extra.item.category,
+                               price=extra.price, usual_price=extra.item.price, goes_with=extra.goes_with)
 
 
 @app.post("/shop/orders", status_code=201)
@@ -232,6 +267,11 @@ async def shop_order(body: ShopOrder, who: Customer) -> OrderView:
         if abs(item.price - wanted.price) > 0.005:
             raise HTTPException(409, f"The price of {item.name} is now ₹{item.price:g}. Look at your basket again.")
         lines += orders.lines_for(item, wanted.units, item.price, len(lines))
+    if body.add_on:
+        extra = addon.pick(shelf, {line.sku: line.units for line in body.lines}, body.add_on.sku)
+        if extra is None or extra.item.sku != body.add_on.sku or abs(extra.price - body.add_on.price) > 0.005:
+            raise HTTPException(409, "The low-price extra has changed. Look at your basket again.")
+        lines += orders.lines_for(extra.item, 1, extra.price, len(lines))
     return _done(await orders.place(Order(
         id=str(body.id), kind="shop", owner_id=who.id, email=who.email, status="placing", sim_day=shelf.day,
         sim_hour=shelf.hour, lines=lines)))
