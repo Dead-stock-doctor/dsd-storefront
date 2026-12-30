@@ -124,3 +124,13 @@ async def test_an_echoed_label_is_taken_off_the_reply(monkeypatch):
     monkeypatch.setattr(negotiator.llm, "write", write)
     said = await negotiator.speak("open", "Toned milk 1 L", 2, 598, 500, "", "Fresh today.")
     assert said == "We can do ₹598 a pack for 2 packs of milk."
+
+
+@pytest.mark.parametrize("share,want", [(0, 663), (0.5, 582), (1, 500), (3, 500), (-1, 663)])
+def test_an_agents_opening_offer_stays_between_the_pack_price_and_the_limit(share, want):
+    assert negotiator.opening(663, 500, share) == want
+
+
+def test_an_offer_names_code_s_price_and_drops_a_pitch_with_a_number():
+    said = negotiator.offer_text("Toned milk 1 L", 2, 12, 582, 663, "Only 3 left, grab them!")
+    assert said == "An offer for you tonight: 2 packs of Toned milk 1 L (×12) at ₹582 a pack, down from ₹663."

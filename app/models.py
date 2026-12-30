@@ -112,6 +112,8 @@ class Deal(Base):
     round: Mapped[int] = mapped_column(default=0)
     status: Mapped[str]  # open | final | agreed | ordered
     messages: Mapped[list] = mapped_column(JSON, default=list)
+    origin: Mapped[str] = mapped_column(default="buyer")  # buyer: the business asked | agent: the B2B agent offered (D70)
+    pitch: Mapped[str | None] = mapped_column(Text, default=None)  # the agent's sentence, no numbers
     created_at: Mapped[datetime] = mapped_column(default=utc_now)
 
 
