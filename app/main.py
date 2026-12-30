@@ -21,7 +21,7 @@ from dsd_common.db import create_tables
 from dsd_common.log import get_logger
 from dsd_common.metrics import instrument
 
-from . import addon, documents, ids, kyc, negotiator, orders, stock, window
+from . import addon, agent_client, documents, ids, kyc, negotiator, orders, stock, window
 from .models import SCHEMA, Base, Business, Deal, DemoWindow, Document, Order, Session, engine, utc_now
 from .settings import settings
 
@@ -553,9 +553,13 @@ async def make_offer(deal_id: str, body: DealOffer, business: Approved, now: Nig
         if deal.status != "open":
             raise HTTPException(409, "The bargaining over this product has ended.")
         deal.round += 1
-        deal.status, deal.asking = negotiator.answer(deal.pack_price, deal.asking, deal.limit, body.price, deal.round)
+        item = (await stock.shelf()).items.get(deal.sku)
+        agent = await agent_client.move(deal, item, body.price, body.text)  # D69; None: the fixed schedule
+        deal.status, deal.asking = negotiator.answer(deal.pack_price, deal.asking, deal.limit, body.price, deal.round,
+                                                     agent.give_way if agent else None)
         said = f"{negotiator.rupees(body.price)} a pack." + (f" {body.text.strip()}" if body.text.strip() else "")
-        reply = await negotiator.speak(deal.status, deal.name, deal.packs, deal.asking, body.price, body.text)
+        reply = await negotiator.speak(deal.status, deal.name, deal.packs, deal.asking, body.price,
+                                       "" if agent and agent.screened else body.text, agent.angle if agent else "")
         deal.messages = [*deal.messages, {"from": "buyer", "text": said}, {"from": "store", "text": reply}]
     return deal_view(deal)
 

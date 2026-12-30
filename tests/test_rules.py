@@ -90,6 +90,13 @@ def test_bargaining_only_comes_down_ends_after_four_offers_and_respects_the_limi
     assert status in ("agreed", "final")
 
 
+@pytest.mark.parametrize("share", [-1, 0, 0.3, 0.95, 1, 7])
+def test_the_agents_share_still_respects_the_limit_and_never_raises_the_price(share):
+    """D69: whatever share the agent asks for, the price stays between the limit and the last asking price."""
+    status, price = negotiator.answer(663, 600, 500, 10, 2, share)
+    assert 500 <= price <= 600 and status == "open"
+
+
 def test_a_generous_offer_is_not_charged_more_than_the_asking_price():
     assert negotiator.answer(663, 663, 500, 900, 1) == ("agreed", 663)
 

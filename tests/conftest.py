@@ -11,6 +11,7 @@ from pathlib import Path
 _db = Path(tempfile.mkdtemp(prefix="dsd-storefront-")) / "test.db"
 os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{_db.as_posix()}"
 os.environ["AZURE_OPENAI_API_KEY"] = ""
+os.environ["B2B_AGENT_URL"] = ""  # the fixed schedule, unless a test brings an agent (D69)
 
 import httpx  # noqa: E402
 import pytest  # noqa: E402
