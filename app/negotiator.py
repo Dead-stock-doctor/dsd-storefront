@@ -65,6 +65,7 @@ async def speak(status: str, name: str, packs: int, price: float, offer: float, 
                            300)
     if not text:
         return fixed
+    text = re.sub(r"^\s*(?:DECISION|ANGLE[^:]*|REPLY)\s*:\s*", "", text, flags=re.IGNORECASE)  # an echoed label
     allowed = {f"{v:g}" for v in (price, offer, packs)} | set(re.findall(r"\d+(?:\.\d+)?", name))
     said_numbers = {f"{float(n):g}" for n in re.findall(r"\d+(?:\.\d+)?", text.replace(",", ""))}
     is_right = f"{price:g}" in said_numbers and said_numbers <= allowed
