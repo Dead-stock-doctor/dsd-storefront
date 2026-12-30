@@ -2,6 +2,8 @@
 
 Code decides every price: it never goes below the store's limit and never takes back a price it has offered. The model
 only finds the words. It is not told the limit, so nothing a buyer writes can make it give the limit away.
+Since D69 the B2B agent may choose how far to give way each round (a share of the room down to the limit); code still
+turns that into the price, within the same bounds, and the fixed schedule answers when the agent does not.
 """
 import math
 import re
@@ -22,9 +24,12 @@ def limit_for(item: Item, packs: int) -> float:
     return float(min(math.ceil(round(unit * item.pack_size, 6)), item.pack_price))
 
 
-def answer(start: float, asking: float, limit: float, offer: float, round_: int) -> tuple[str, float]:
-    """The reply to the buyer's offer number `round_` (from 1): agreed, open (a counter-offer) or final."""
-    counter = min(asking, float(math.ceil(start - (start - limit) * _GIVES_WAY[round_ - 1])))
+def answer(start: float, asking: float, limit: float, offer: float, round_: int,
+           give_way: float | None = None) -> tuple[str, float]:
+    """The reply to the buyer's offer number `round_` (from 1): agreed, open (a counter-offer) or final.
+    `give_way`: the agent's share of the room between `start` and `limit` (D69); else the fixed schedule's."""
+    share = _GIVES_WAY[round_ - 1] if give_way is None else min(1.0, max(0.0, give_way))
+    counter = min(asking, max(limit, float(math.ceil(start - (start - limit) * share))))
     if offer >= counter:
         return "agreed", min(offer, asking)
     return ("final" if round_ >= ROUNDS else "open"), counter
@@ -50,12 +55,17 @@ SYSTEM = (
 )
 
 
-async def speak(status: str, name: str, packs: int, price: float, offer: float, buyer_text: str) -> str:
+async def speak(status: str, name: str, packs: int, price: float, offer: float, buyer_text: str,
+                angle: str = "") -> str:
     fixed = plain(status, name, packs, price)
     said = re.sub(r"[<>]", " ", buyer_text)
-    text = await llm.write(SYSTEM, f"DECISION: {fixed}\nTHEIR OFFER: {rupees(offer)} a pack\n<buyer>{said}</buyer>", 300)
+    angle = "" if re.search(r"\d", angle) else re.sub(r"[<>]", " ", angle)[:160]  # an argument, never a number
+    hint = f"\nANGLE (you may use it): {angle}" if angle and status != "agreed" else ""
+    text = await llm.write(SYSTEM, f"DECISION: {fixed}{hint}\nTHEIR OFFER: {rupees(offer)} a pack\n<buyer>{said}</buyer>",
+                           300)
     if not text:
         return fixed
+    text = re.sub(r"^\s*(?:DECISION|ANGLE[^:]*|REPLY)\s*:\s*", "", text, flags=re.IGNORECASE)  # an echoed label
     allowed = {f"{v:g}" for v in (price, offer, packs)} | set(re.findall(r"\d+(?:\.\d+)?", name))
     said_numbers = {f"{float(n):g}" for n in re.findall(r"\d+(?:\.\d+)?", text.replace(",", ""))}
     is_right = f"{price:g}" in said_numbers and said_numbers <= allowed

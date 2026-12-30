@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     database_url: str = "postgresql+asyncpg://dsd:dsd@db:5432/dsd"
     inventory_url: str = "http://inventory:8002"
+    b2b_agent_url: str = "http://b2b_agent:8204"  # D69: the agent decides how far to give way; empty: fixed schedule
     azure_openai_endpoint: str = ""
     azure_openai_api_key: str = ""
     azure_openai_api_version: str = ""
