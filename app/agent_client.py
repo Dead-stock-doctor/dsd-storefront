@@ -39,3 +39,34 @@ async def move(deal, item, offer: float, text: str) -> Move | None:
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
         log.warning(f"b2b agent unavailable for bargaining ({type(e).__name__}); the fixed schedule answers")
         return None
+
+
+@dataclass(frozen=True)
+class Pick:
+    sku: str
+    packs: int
+    give_way: float  # share of the way from the pack price to the limit for the opening offer
+    pitch: str
+
+
+async def offers(business_type: str, past_skus: list[str], items) -> list[Pick]:
+    """The agent's picks for one business (D70); none when the agent is off, slow or wrong."""
+    if not settings.b2b_agent_url or not items:
+        return []
+    body = {"business_type": business_type, "past_skus": past_skus[:50],
+            "items": [{"sku": i.sku, "name": i.name, "category": i.category, "hours_left": i.hours_left,
+                       "packs_left": i.packs, "pack_size": i.pack_size} for i in items][:40]}
+    try:
+        async with httpx.AsyncClient(base_url=settings.b2b_agent_url, timeout=TIMEOUT_S + 4) as c:
+            r = await c.post("/offers/pick", json=body)
+            r.raise_for_status()
+            out = []
+            for p in r.json()["picks"][:3]:
+                share = float(p["give_way"])
+                if not 0 <= share <= 1 or int(p["packs"]) < 1:
+                    raise ValueError("pick out of range")
+                out.append(Pick(str(p["sku"]), int(p["packs"]), share, str(p.get("pitch", ""))))
+            return out
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+        log.warning(f"b2b agent unavailable for offers ({type(e).__name__}); no offers tonight")
+        return []

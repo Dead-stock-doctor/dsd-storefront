@@ -15,24 +15,43 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 from dsd_common.db import create_tables
 from dsd_common.log import get_logger
 from dsd_common.metrics import instrument
 
 from . import addon, agent_client, documents, ids, kyc, negotiator, orders, stock, window
-from .models import SCHEMA, Base, Business, Deal, DemoWindow, Document, Order, Session, engine, utc_now
+from .models import (
+    SCHEMA,
+    Base,
+    Business,
+    Deal,
+    DemoWindow,
+    Document,
+    Order,
+    OrderLine,
+    Session,
+    engine,
+    utc_now,
+)
 from .settings import settings
 
 SERVICE = "storefront"
 log = get_logger(SERVICE, settings.log_level)
-_reading = asyncio.Semaphore(2)  # reading documents is slow and uses a whole processor
+_reading = asyncio.Semaphore(2)
+UPGRADES = ("ALTER TABLE deal ADD COLUMN IF NOT EXISTS origin varchar NOT NULL DEFAULT 'buyer'",
+            "ALTER TABLE deal ADD COLUMN IF NOT EXISTS pitch text")
+_offered: set[tuple[str, str]] = set()  # (business, window) already given the agent's offers  # reading documents is slow and uses a whole processor
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await create_tables(engine, Base.metadata, schema=SCHEMA)
+    if engine.dialect.name == "postgresql":  # columns added after the table first shipped (D70)
+        async with engine.begin() as conn:
+            for statement in UPGRADES:
+                await conn.execute(text(statement))
     task = asyncio.create_task(orders.keep_finishing())
     yield
     task.cancel()
@@ -481,11 +500,14 @@ class DealView(BaseModel):
     status: Literal["open", "final", "agreed", "ordered"]
     offers_left: int
     messages: list[dict]
+    origin: Literal["buyer", "agent"] = "buyer"
+    pitch: str | None = None
 
 
 def deal_view(d: Deal) -> DealView:
     return DealView(id=d.id, sku=d.sku, name=d.name, pack_size=d.pack_size, packs=d.packs, pack_price=d.pack_price,
-                    asking=d.asking, status=d.status, offers_left=negotiator.ROUNDS - d.round, messages=d.messages)
+                    asking=d.asking, status=d.status, offers_left=negotiator.ROUNDS - d.round, messages=d.messages,
+                    origin=d.origin or "buyer", pitch=d.pitch)
 
 
 class DealStart(BaseModel):
@@ -562,6 +584,52 @@ async def make_offer(deal_id: str, body: DealOffer, business: Approved, now: Nig
                                        "" if agent and agent.screened else body.text, agent.angle if agent else "")
         deal.messages = [*deal.messages, {"from": "buyer", "text": said}, {"from": "store", "text": reply}]
     return deal_view(deal)
+
+
+AT_RISK_HOURS = 48  # the products the agent may offer: what limit_for already treats as urgent
+
+
+@app.get("/business/offers")
+async def agent_offers(business: Approved, now: Night) -> list[DealView]:
+    """The B2B agent's offers to this business tonight (D70): asked once per window, then kept as ordinary deals the
+    business can take, bargain over or ignore. Code sets each opening price from the agent's share, never below the
+    limit. Without the agent there are none."""
+    key = (business.id, now.slot_id)
+    if key not in _offered:
+        await _make_offers(business, now)
+        _offered.add(key)
+    async with Session() as s:
+        rows = await s.scalars(select(Deal).where(Deal.business_id == business.id, Deal.slot_id == now.slot_id,
+                                                  Deal.origin == "agent").order_by(Deal.created_at))
+        return [deal_view(d) for d in rows]
+
+
+async def _make_offers(business: Business, now: window.Window) -> None:
+    items = [i for i in (await stock.shelf()).items.values() if i.packs > 0 and i.hours_left <= AT_RISK_HOURS]
+    if not items:
+        return
+    async with Session() as s:
+        past = list(await s.scalars(select(OrderLine.sku).join(Order).where(Order.owner_id == business.owner_id)
+                                    .distinct().limit(50)))
+    picks = await agent_client.offers(business.type, past, items)
+    by_sku = {i.sku: i for i in items}
+    async with Session.begin() as s:
+        await s.scalar(select(Business.id).where(Business.id == business.id).with_for_update())  # one at a time
+        taken = set(await s.scalars(select(Deal.sku).where(Deal.business_id == business.id,
+                                                           Deal.slot_id == now.slot_id)))
+        for p in picks:
+            item = by_sku.get(p.sku)
+            if item is None or p.sku in taken:
+                continue  # the business already bargains over it tonight
+            packs = max(1, min(p.packs, item.packs))
+            limit = negotiator.limit_for(item, packs)
+            price = negotiator.opening(item.pack_price, limit, p.give_way)
+            s.add(Deal(business_id=business.id, slot_id=now.slot_id, sku=item.sku, name=item.name,
+                       pack_size=item.pack_size, packs=packs, pack_price=item.pack_price, asking=price, limit=limit,
+                       round=0, status="open", origin="agent", pitch=p.pitch or None,
+                       messages=[{"from": "store", "text": negotiator.offer_text(item.name, packs, item.pack_size,
+                                                                                  price, item.pack_price, p.pitch)}]))
+            taken.add(p.sku)
 
 
 @app.post("/business/deals/{deal_id}/accept")

@@ -35,6 +35,20 @@ def answer(start: float, asking: float, limit: float, offer: float, round_: int,
     return ("final" if round_ >= ROUNDS else "open"), counter
 
 
+def opening(start: float, limit: float, share: float) -> float:
+    """An agent's opening offer (D70): `share` of the way from the pack price to the limit, never below the limit."""
+    share = min(1.0, max(0.0, share))
+    return min(start, max(limit, float(math.ceil(start - (start - limit) * share))))
+
+
+def offer_text(name: str, packs: int, pack_size: int, price: float, start: float, pitch: str | None) -> str:
+    """The agent's offer in code's words: its pitch (no numbers) and the price code set."""
+    pitch = "" if not pitch or re.search(r"\d", pitch) else re.sub(r"[<>]", " ", pitch).strip()[:160]
+    many = f"{packs} {'pack' if packs == 1 else 'packs'} of {name} (×{pack_size})"
+    cut = f", down from {rupees(start)}" if price < start else ""
+    return f"{pitch + ' ' if pitch else ''}An offer for you tonight: {many} at {rupees(price)} a pack{cut}."
+
+
 def rupees(value: float) -> str:
     return f"₹{value:,.2f}".removesuffix(".00")
 
