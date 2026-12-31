@@ -378,7 +378,7 @@ async def test_text_flagged_by_prompt_shields_never_reaches_the_wording_model(ap
 
 def agent_offers(monkeypatch, picks, status=200):
     """The agent's picks, and what it was asked."""
-    from app import agent_client, main
+    from app import agent_client
 
     asked = []
 
@@ -387,7 +387,6 @@ def agent_offers(monkeypatch, picks, status=200):
         return httpx.Response(status, json={"picks": picks, "decided_by": "agent", "lessons_used": []})
 
     real = httpx.AsyncClient
-    main._offered.clear()
     monkeypatch.setattr(agent_client.settings, "b2b_agent_url", "http://b2b_agent")
     monkeypatch.setattr(agent_client.httpx, "AsyncClient",
                         lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
@@ -450,3 +449,57 @@ async def test_no_offers_without_the_agent_or_for_a_product_already_bargained_ov
     agent_offers(monkeypatch, [{"sku": "MILK-1L", "packs": 2, "give_way": 0.5, "pitch": PITCH}])
     await start(api)
     assert (await api.get("/business/offers", headers=CAFE)).json() == []
+
+
+async def test_the_ask_is_kept_in_the_database_so_a_restart_does_not_ask_again(api, clock, texts, monkeypatch):
+    from sqlalchemy import select
+
+    from app.models import OfferAsk, Session
+
+    asked = agent_offers(monkeypatch, [{"sku": "MILK-1L", "packs": 2, "give_way": 0.3, "pitch": PITCH}])
+    await approve(api)
+    clock(NIGHT)
+    await api.get("/business/offers", headers=CAFE)
+    async with Session() as s:
+        assert len((await s.scalars(select(OfferAsk))).all()) == 1
+    agent_offers(monkeypatch, [{"sku": "MILK-1L", "packs": 2, "give_way": 0.3, "pitch": PITCH}])  # a fresh agent
+    assert len((await api.get("/business/offers", headers=CAFE)).json()) == 1 and len(asked) == 1
+
+
+async def test_managers_see_what_became_of_each_offer(api, clock, texts, monkeypatch, inventory):
+    from .conftest import CLERK, batch
+
+    inventory.batches.append(batch("B-CURD-002", "CURD-400", "Curd 400 g", "dairy", 30, 50, 50, 30, 25, 20))
+    agent_offers(monkeypatch, [{"sku": "MILK-1L", "packs": 2, "give_way": 0.4, "pitch": PITCH},
+                               {"sku": "CURD-400", "packs": 1, "give_way": 0.2, "pitch": PITCH}])
+    await approve(api)
+    clock(NIGHT)
+    offers = {o["sku"]: o for o in (await api.get("/business/offers", headers=CAFE)).json()}
+    milk = (await api.post(f"/business/deals/{offers['MILK-1L']['id']}/accept", headers=CAFE)).json()
+    assert (await api.post("/business/orders", json=packs(("MILK-1L", 2, 1, milk["id"])), headers=CAFE)).status_code == 201
+    seen = (await api.get("/manage/agent-deals", headers=BOSS)).json()
+    rows = {o["sku"]: o for o in seen["offers"]}
+    assert rows["MILK-1L"]["outcome"] == "taken" and rows["MILK-1L"]["ordered"]
+    assert rows["MILK-1L"]["recovered"] == 2 * milk["asking"] and rows["MILK-1L"]["business_type"] == "cafe"
+    assert rows["MILK-1L"]["discount"] == round(1 - milk["asking"] / milk["pack_price"], 4) > 0
+    assert rows["MILK-1L"]["category"] == "dairy" and "limit" not in rows["MILK-1L"]
+    assert rows["CURD-400"]["outcome"] == "open" and rows["CURD-400"]["recovered"] == 0
+    assert seen["summary"] | {"average_discount": None} == {
+        "offers": 2, "taken": 1, "bargained": 0, "no_deal": 0, "ignored": 0, "open": 1,
+        "recovered": 2 * milk["asking"], "average_discount": None}
+    assert seen["summary"]["average_discount"] == rows["MILK-1L"]["discount"]
+    assert (await api.get("/manage/agent-deals", headers=CLERK)).status_code == 200
+    assert (await api.get("/manage/agent-deals", headers=CAFE)).status_code == 403
+    clock(MORNING)  # the night window has closed: the untouched offer was ignored
+    later = {o["sku"]: o for o in (await api.get("/manage/agent-deals", headers=BOSS)).json()["offers"]}
+    assert later["CURD-400"]["outcome"] == "ignored" and later["MILK-1L"]["outcome"] == "taken"
+
+
+def test_an_offer_bargained_over_without_agreement_is_no_deal():
+    from app.main import outcome_of
+    from app.models import Deal
+
+    deal = Deal(status="final", round=4, slot_id="night-1")
+    assert outcome_of(deal, "night-1") == "open" and outcome_of(deal, None) == "no_deal"
+    assert outcome_of(Deal(status="agreed", round=2, slot_id="night-1"), None) == "bargained"
+    assert outcome_of(Deal(status="open", round=0, slot_id="night-1"), "morning-2") == "ignored"

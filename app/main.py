@@ -29,6 +29,7 @@ from .models import (
     Deal,
     DemoWindow,
     Document,
+    OfferAsk,
     Order,
     OrderLine,
     Session,
@@ -39,10 +40,10 @@ from .settings import settings
 
 SERVICE = "storefront"
 log = get_logger(SERVICE, settings.log_level)
-_reading = asyncio.Semaphore(2)
+_reading = asyncio.Semaphore(2)  # reading documents is slow and uses a whole processor
 UPGRADES = ("ALTER TABLE deal ADD COLUMN IF NOT EXISTS origin varchar NOT NULL DEFAULT 'buyer'",
-            "ALTER TABLE deal ADD COLUMN IF NOT EXISTS pitch text")
-_offered: set[tuple[str, str]] = set()  # (business, window) already given the agent's offers  # reading documents is slow and uses a whole processor
+            "ALTER TABLE deal ADD COLUMN IF NOT EXISTS pitch text",
+            "ALTER TABLE deal ADD COLUMN IF NOT EXISTS category varchar")
 
 
 @asynccontextmanager
@@ -551,7 +552,7 @@ async def start_deal(body: DealStart, business: Approved, now: Night) -> DealVie
                                                 Deal.sku == body.sku)):
             raise HTTPException(409, f"You have already bargained over {item.name} tonight.")
         deal = Deal(business_id=business.id, slot_id=now.slot_id, sku=item.sku, name=item.name,
-                    pack_size=item.pack_size, packs=body.packs, pack_price=item.pack_price, asking=item.pack_price,
+                    category=item.category, pack_size=item.pack_size, packs=body.packs, pack_price=item.pack_price, asking=item.pack_price,
                     limit=negotiator.limit_for(item, body.packs), round=0, status="open", messages=[
                         {"from": "store", "text": f"{item.name}, {body.packs} × pack of {item.pack_size}. A pack is "
                          f"{negotiator.rupees(item.pack_price)}. What would you pay?"}])
@@ -593,11 +594,12 @@ AT_RISK_HOURS = 48  # the products the agent may offer: what limit_for already t
 async def agent_offers(business: Approved, now: Night) -> list[DealView]:
     """The B2B agent's offers to this business tonight (D70): asked once per window, then kept as ordinary deals the
     business can take, bargain over or ignore. Code sets each opening price from the agent's share, never below the
-    limit. Without the agent there are none."""
-    key = (business.id, now.slot_id)
-    if key not in _offered:
+    limit. Without the agent there are none. Since D72 the ask is recorded in the database, so a restart does not
+    ask the agent again."""
+    async with Session() as s:
+        asked = await s.get(OfferAsk, (business.id, now.slot_id))
+    if asked is None:
         await _make_offers(business, now)
-        _offered.add(key)
     async with Session() as s:
         rows = await s.scalars(select(Deal).where(Deal.business_id == business.id, Deal.slot_id == now.slot_id,
                                                   Deal.origin == "agent").order_by(Deal.created_at))
@@ -606,15 +608,18 @@ async def agent_offers(business: Approved, now: Night) -> list[DealView]:
 
 async def _make_offers(business: Business, now: window.Window) -> None:
     items = [i for i in (await stock.shelf()).items.values() if i.packs > 0 and i.hours_left <= AT_RISK_HOURS]
-    if not items:
-        return
-    async with Session() as s:
-        past = list(await s.scalars(select(OrderLine.sku).join(Order).where(Order.owner_id == business.owner_id)
-                                    .distinct().limit(50)))
-    picks = await agent_client.offers(business.type, past, items)
+    picks = []
+    if items:
+        async with Session() as s:
+            past = list(await s.scalars(select(OrderLine.sku).join(Order).where(Order.owner_id == business.owner_id)
+                                        .distinct().limit(50)))
+        picks = await agent_client.offers(business.type, past, items)
     by_sku = {i.sku: i for i in items}
     async with Session.begin() as s:
         await s.scalar(select(Business.id).where(Business.id == business.id).with_for_update())  # one at a time
+        if await s.get(OfferAsk, (business.id, now.slot_id)):
+            return  # another request asked meanwhile
+        s.add(OfferAsk(business_id=business.id, slot_id=now.slot_id))
         taken = set(await s.scalars(select(Deal.sku).where(Deal.business_id == business.id,
                                                            Deal.slot_id == now.slot_id)))
         for p in picks:
@@ -625,8 +630,8 @@ async def _make_offers(business: Business, now: window.Window) -> None:
             limit = negotiator.limit_for(item, packs)
             price = negotiator.opening(item.pack_price, limit, p.give_way)
             s.add(Deal(business_id=business.id, slot_id=now.slot_id, sku=item.sku, name=item.name,
-                       pack_size=item.pack_size, packs=packs, pack_price=item.pack_price, asking=price, limit=limit,
-                       round=0, status="open", origin="agent", pitch=p.pitch or None,
+                       category=item.category, pack_size=item.pack_size, packs=packs, pack_price=item.pack_price,
+                       asking=price, limit=limit, round=0, status="open", origin="agent", pitch=p.pitch or None,
                        messages=[{"from": "store", "text": negotiator.offer_text(item.name, packs, item.pack_size,
                                                                                   price, item.pack_price, p.pitch)}]))
             taken.add(p.sku)
@@ -749,3 +754,73 @@ async def collected(order_id: str, _: Manager) -> OrderView:
             raise HTTPException(409, "This order is not ready yet.")
         order.status = "collected"
     return view(order)
+
+
+# --- The agent's offers and what became of them (D72)
+
+class AgentDealRow(BaseModel):
+    id: str
+    business: str
+    business_type: str
+    sku: str
+    name: str
+    category: str | None
+    packs: int
+    pack_price: float
+    price: float  # the opening price while untouched, else the last price asked or agreed
+    discount: float  # 1 - price / pack_price, a fraction
+    rounds: int
+    outcome: Literal["taken", "bargained", "no_deal", "ignored", "open"]
+    ordered: bool
+    recovered: float  # what an ordered offer brought in; food the store would otherwise have had to waste
+    slot_id: str
+    created_at: datetime
+
+
+class AgentDealSummary(BaseModel):
+    offers: int
+    taken: int
+    bargained: int
+    no_deal: int
+    ignored: int
+    open: int
+    recovered: float
+    average_discount: float | None  # over offers the business agreed to
+
+
+class AgentDeals(BaseModel):
+    summary: AgentDealSummary
+    offers: list[AgentDealRow]
+
+
+def outcome_of(d: Deal, current_slot: str | None) -> str:
+    """taken: agreed at the opening price; bargained: agreed after offers; no_deal: offers, no agreement; ignored:
+    left untouched until the window closed; open: the window is still open and nothing is agreed yet."""
+    if d.status in ("agreed", "ordered"):
+        return "taken" if d.round == 0 else "bargained"
+    if d.slot_id == current_slot:
+        return "open"
+    return "ignored" if d.round == 0 else "no_deal"
+
+
+@app.get("/manage/agent-deals")
+async def agent_deals(_: Annotated[Person, only("manager", "viewer")], now: Now) -> AgentDeals:
+    """Every offer the B2B agent made, newest first, and what became of it. learning reads it as a viewer for the
+    lessons it draws from offers; the limit stays out."""
+    async with Session() as s:
+        rows = (await s.execute(select(Deal, Business.name, Business.type).join(Business)
+                                .where(Deal.origin == "agent").order_by(Deal.created_at.desc()).limit(500))).all()
+    offers = []
+    for d, name, kind in rows:
+        outcome = outcome_of(d, now.slot_id)
+        offers.append(AgentDealRow(
+            id=d.id, business=name, business_type=kind, sku=d.sku, name=d.name, category=d.category, packs=d.packs,
+            pack_price=d.pack_price, price=d.asking, discount=round(1 - d.asking / d.pack_price, 4) if d.pack_price else 0,
+            rounds=d.round, outcome=outcome, ordered=d.status == "ordered",
+            recovered=round(d.asking * d.packs, 2) if d.status == "ordered" else 0.0, slot_id=d.slot_id,
+            created_at=d.created_at))
+    agreed = [o for o in offers if o.outcome in ("taken", "bargained")]
+    count = {k: sum(o.outcome == k for o in offers) for k in ("taken", "bargained", "no_deal", "ignored", "open")}
+    return AgentDeals(offers=offers, summary=AgentDealSummary(
+        offers=len(offers), **count, recovered=round(sum(o.recovered for o in offers), 2),
+        average_discount=round(sum(o.discount for o in agreed) / len(agreed), 4) if agreed else None))
