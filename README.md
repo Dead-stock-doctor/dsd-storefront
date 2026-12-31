@@ -3,6 +3,14 @@
 
 Part of Dead Stock Doctor: the whole system, its docs and how to run it are in [dead-stock-doctor/dsd-platform](https://github.com/dead-stock-doctor/dsd-platform).
 
+**In short:**
+
+- The online shop and the business (B2B) portal.
+- Businesses register, order packs in the night and morning windows and bargain with the store.
+- The B2B agent sets how far the store gives way; code keeps every price above the limit.
+- Records the agent's offers and their outcomes for learning (D72).
+- Reads receipts with Tesseract OCR.
+
 - **Owner:** Mohammad (B), team `@dead-stock-doctor/team-orchestration`
 - **Port:** 8011
 - **Image:** `ghcr.io/dead-stock-doctor/dsd-storefront:<git sha>` (and `:main`)
