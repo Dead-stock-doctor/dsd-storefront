@@ -114,7 +114,16 @@ class Deal(Base):
     messages: Mapped[list] = mapped_column(JSON, default=list)
     origin: Mapped[str] = mapped_column(default="buyer")  # buyer: the business asked | agent: the B2B agent offered (D70)
     pitch: Mapped[str | None] = mapped_column(Text, default=None)  # the agent's sentence, no numbers
+    category: Mapped[str | None] = mapped_column(default=None)  # for the agent's lessons from offers (D72)
     created_at: Mapped[datetime] = mapped_column(default=utc_now)
+
+
+class OfferAsk(Base):
+    """A business was given the agent's offers in this window (D72): kept here, so a restart does not ask again."""
+    __tablename__ = "offer_ask"
+    business_id: Mapped[str] = mapped_column(ForeignKey("business.id"), primary_key=True)
+    slot_id: Mapped[str] = mapped_column(primary_key=True)
+    asked_at: Mapped[datetime] = mapped_column(default=utc_now)
 
 
 class DemoWindow(Base):
